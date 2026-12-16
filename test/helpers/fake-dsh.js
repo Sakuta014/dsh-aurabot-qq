@@ -22,6 +22,7 @@ export function createFakeDsh({ brain }) {
     const tools = new Map()
     const contexts = new Map()
     const restrictions = new Map()
+    const guards = new Set()
     const events = []
     let turn = 0
     let chain = Promise.resolve()
@@ -45,6 +46,10 @@ export function createFakeDsh({ brain }) {
             tools.set(t.name, t)
             let active = true
             return () => { if (active && tools.get(t.name) === t) tools.delete(t.name); active = false }
+          },
+          guard: (guard) => {
+            guards.add(guard)
+            return () => guards.delete(guard)
           },
           restrict: ({ deny = [], allow } = {}) => {
             // 只给 allow 不给 deny：空 allow 集 = 全局工具全部不可见（真实宿主同义）
@@ -90,15 +95,28 @@ export function createFakeDsh({ brain }) {
           const ctxText = [...contexts.values()].map((c) => c.text()).filter(Boolean).join('\n')
           const persona = variables.get('aurabot_persona')?.() || ''
           const calls = []
+          const visibleTools = new Map([
+            ...[...globalTools].filter(([name]) => !agent.guestLocked && !agent.denied.has(name)),
+            ...tools,
+          ])
+          const toolSchemas = [...visibleTools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }))
           const callTool = async (name, args) => {
-            const t = tools.get(name)
+            const t = visibleTools.get(name)
             if (!t) { calls.push({ name, args, result: { ok: false, message: 'no such tool' } }); return null }
-            const result = await t.execute(args, { agent })
+            let result
+            for (const guard of guards) {
+              const denial = guard({ agent, name, arguments: args })
+              if (denial !== undefined) {
+                result = { ok: false, message: typeof denial === 'string' ? denial : denial.reason }
+                break
+              }
+            }
+            if (!result) result = await t.execute(args, { agent })
             calls.push({ name, args, result })
             return result
           }
-          const reply = await brain({ preset, text, inputText, images, ctxText, persona, callTool, toolNames: [...tools.keys()], source: msg.source })
-          turns.push({ source: msg.source, sessionId, preset, userText: text, inputText, images: images.length, reply, toolCalls: calls, ctxText })
+          const reply = await brain({ preset, text, inputText, images, ctxText, persona, callTool, toolNames: [...visibleTools.keys()], source: msg.source })
+          turns.push({ source: msg.source, sessionId, preset, userText: text, inputText, images: images.length, reply, toolCalls: calls, toolSchemas, ctxText })
           emit('session/event', session, { type: 'assistant/message', data: { turn: myTurn, message: { content: [{ type: 'text', text: reply }] } } })
           emit('session/event', session, { type: 'turn/end', data: { turn: myTurn, reason: { kind: 'completed' } } })
         })

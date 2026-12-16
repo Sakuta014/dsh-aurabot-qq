@@ -2,7 +2,7 @@
 //
 // 这里的重点是 purpose.test.js 用假 hub 测不到的东西：
 //   · runTurnInChat 真的走 pushToSession，turn/end 一来就把 busy/running 放开（不踩 #90 那种泄漏）；
-//   · noTools 时这一轮把全局工具整层收走，轮次结束后必须还回来；
+//   · noTools 保留工具定义，只在执行前拒绝；下一轮照常执行；
 //   · 主人正在说话（busy）时一律让位，绝不收工具；
 //   · 回复由 turn/end 自己落地，调用方不再 deliver 第二次。
 import { test } from 'node:test'
@@ -18,7 +18,7 @@ const OWNER = '10000001'
 const CHAT = `private:${OWNER}`
 const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(setImmediate) }
 
-function setup(t, { brain, dryRun = false, review } = {}) {
+function setup(t, { brain, dryRun = false, onLocalTool = async () => ({ ok: true }) } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aurabot-nudge-session-'))
   const old = process.env.AURABOT_DATA_DIR
   process.env.AURABOT_DATA_DIR = dir
@@ -31,8 +31,8 @@ function setup(t, { brain, dryRun = false, review } = {}) {
     getConfig: () => cfg,
     log: Object.fromEntries(['info', 'warn', 'debug', 'error'].map((k) => [k, () => {}])),
     onebot: { async call() { return { message_id: 1 } } },
-    // 挂一个「本机工具」：noTools 那一轮它必须被收走
-    buildTools: () => [{ name: 'local-probe', execute: async () => ({ ok: true }) }],
+    // 挂一个插件工具：noTools 轮可见但不能执行
+    buildTools: () => [{ name: 'local-probe', execute: onLocalTool }],
     hooks: { send: async (segments) => { sent.push(segments); return segments } },
   })
   // 真实宿主里这条线是 host.js 接的（src/host.js 的 ctx.on('session/event')）。
@@ -62,11 +62,89 @@ test('runTurnInChat：在目标私聊里生成一轮，回复由 turn/end 自己
   assert.match(JSON.stringify(s.sent), /在呢在呢/)
 })
 
-test('runTurnInChat：noTools 收走全局工具，轮次结束后还回来', async (t) => {
-  const s = setup(t, { brain: async () => '在呢' })
+const ownerChat = { kind: 'private', chatId: CHAT, userId: OWNER, groupId: '', nickname: '主人' }
+const normalTurn = (hub) => hub.pushToSession(ownerChat, [{ type: 'text', text: '在吗' }], OWNER)
+
+test('runTurnInChat：noTools 不改请求工具定义，拒绝全局和插件工具，只限制本轮', async (t) => {
+  const executions = []
+  const s = setup(t, {
+    brain: async ({ callTool }) => {
+      await callTool('global-probe', {})
+      await callTool('local-probe', {})
+      return ''
+    },
+    onLocalTool: async () => { executions.push('local'); return { ok: true } },
+  })
+  t.after(s.fake.ctx.tools.register({
+    name: 'global-probe', description: '全局探针', parameters: { type: 'object' },
+    execute: async () => { executions.push('global'); return { ok: true } },
+  }))
+  await normalTurn(s.hub)
   await s.hub.runTurnInChat(CHAT, '【系统提醒】追一句', { noTools: true })
-  const agent = [...s.fake.agents.values()].pop()
-  assert.equal(agent.guestLocked, 0, '轮次结束后全局工具必须还回来（不能把主人下一轮也锁住）')
+  await normalTurn(s.hub)
+  const [before, proactive, after] = s.fake.turns
+  assert.equal(proactive.sessionId, before.sessionId)
+  assert.deepEqual(proactive.toolSchemas, before.toolSchemas)
+  assert.deepEqual(after.toolSchemas, before.toolSchemas)
+  assert.deepEqual(proactive.toolCalls.map((c) => c.result?.ok), [false, false])
+  assert.deepEqual(executions, ['global', 'local', 'global', 'local'])
+})
+
+test('runTurnInChat：宿主缺少 guard 时不提交 noTools 轮次', async (t) => {
+  const s = setup(t, { brain: async () => '' })
+  await normalTurn(s.hub)
+  const [agent] = s.fake.agents.values()
+  delete agent.ctx.tools.guard
+  await assert.rejects(s.hub.runTurnInChat(CHAT, '【系统提醒】追一句', { noTools: true }), /guard/)
+  assert.equal(s.fake.turns.length, 1)
+  await normalTurn(s.hub)
+  assert.equal(s.fake.turns.length, 2)
+})
+
+test('runTurnInChat：提交失败会撤销本轮 guard', async (t) => {
+  let executions = 0
+  const s = setup(t, {
+    brain: async ({ callTool }) => { await callTool('local-probe', {}); return '' },
+    onLocalTool: async () => { executions++; return { ok: true } },
+  })
+  await normalTurn(s.hub)
+  const [agent] = s.fake.agents.values()
+  const followup = agent.followup
+  agent.followup = async () => { throw new Error('提交探针失败') }
+  await assert.rejects(s.hub.runTurnInChat(CHAT, '【系统提醒】追一句', { noTools: true }), /提交探针失败/)
+  agent.followup = followup
+  await normalTurn(s.hub)
+  assert.equal(executions, 2)
+})
+
+test('runTurnInChat：等待超时不能让尚未停稳的主动回合执行工具', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let resume, lateTool, executions = 0
+  const cancellations = []
+  const gate = new Promise((resolve) => { resume = resolve })
+  t.after(resume)
+  const s = setup(t, {
+    brain: async ({ text, callTool }) => {
+      if (text.includes('追一句')) { lateTool = callTool; await gate }
+      else await callTool('local-probe', {})
+      return ''
+    },
+    onLocalTool: async () => { executions++; return { ok: true } },
+  })
+  const proactive = s.hub.runTurnInChat(CHAT, '【系统提醒】追一句', { noTools: true, timeoutMs: 5000 })
+  await settle()
+  assert.equal(typeof lateTool, 'function')
+  const [agent] = s.fake.agents.values()
+  agent.cancel = async (reason) => cancellations.push(reason)
+  t.mock.timers.tick(5000)
+  assert.deepEqual(await proactive, { ok: false, reason: 'timeout' })
+  assert.deepEqual(cancellations, [{ kind: 'user' }])
+  assert.equal((await lateTool('local-probe', {})).ok, false)
+  assert.equal(executions, 0)
+  resume()
+  await settle()
+  await normalTurn(s.hub)
+  assert.equal(executions, 1)
 })
 
 test('runTurnInChat：主人正在说话（busy）时让位，并且绝不收工具', async (t) => {

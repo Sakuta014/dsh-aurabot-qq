@@ -3724,6 +3724,10 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     // 私聊 steer 准备期间原轮次可能已结束：允许沿用既有 followup 回退，这里只复查群响应模式。
     if (turnToken && !groupChatAllowed(chat.chatId)) throw new Error('群响应模式已切换，取消旧群消息提交')
     assertActive(); opts.assertAuthorized?.(); assertMemoryCurrent()
+    if (opts.beforeSubmit) {
+      checkTurn(chat.chatId, turnToken)
+      opts.beforeSubmit(agent)
+    }
     startTyping(key, chat)
     if (chat.kind !== 'system' && getConfig().conversationContext?.enabled === true) {
       try {
@@ -3814,9 +3818,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
    * 在这里生成，上下文就是目标私聊的真实时间线，elapsed 天然正确。
    *
    * 三条硬约束（作者与维护者都点过）：
-   *   · 不能拿工具：noTools 时本轮临时收走全局工具，turn/end 与异常路径都释放；
+   *   · 不能执行工具：noTools 只在执行层拒绝，保留原请求工具定义；
    *   · 不打断主人：busy（主人正在跟她说话）一律让位，返回 { ok:false, reason:'busy' }，
-   *     由调用方决定不消耗这次机会——宁可这一轮丢掉，也不能收走主人那轮的工具；
+   *     由调用方决定不消耗这次机会——宁可这一轮丢掉，也不能限制主人那轮的工具；
    *   · 不复用 runSystemTurn 的装配：全程走 pushToSession，保留 turnState / running / turn/end 的完整时序，
    *     否则会踩 #90 那类 running 泄漏。
    *
@@ -3836,23 +3840,19 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     if (isBusy(id) || running.has(id)) return { ok: false, reason: 'busy' }
     const cfg = getConfig()
     const chat = { chatId: id, kind: 'private', userId: tgt.id, groupId: '', nickname: cfg.ownerName || '主人' }
-    // 先拿到会话（可能新建）：restrict 需要 agent 句柄。
-    const { agent } = await agentFor(chat)
+    // 先拿到会话（可能新建），再判断主人是否已抢先开启一轮。
+    await agentFor(chat)
     assertActive()
     // 第二道 busy 判定（Lead 要求）：等会话的这段 await 里主人可能刚发来消息。
     // 任一次不满足就直接让位，绝不在「主人正说话」的会话上收工具。
     if (isBusy(id) || running.has(id)) return { ok: false, reason: 'busy' }
     let gateOff = null
-    // 本轮临时收走全局工具（只在这一轮、只在这个会话上生效；插件自己的 qq_* 工具不归 restrict 管）。
-    if (noTools) {
-      try { gateOff = agent.ctx.tools.restrict({ allow: [] }) } catch (error) { log.debug(`本轮收工具失败（${id}）：`, error.message) }
-    }
+    let guardedAgent = null
     const releaseGate = () => {
       if (!gateOff) return
-      try { gateOff() } catch (error) { log.debug(`恢复工具失败（${id}）：`, error.message) }
+      try { gateOff() } catch (error) { log.debug(`撤销本轮工具 guard 失败（${id}）：`, error.message) }
       gateOff = null
     }
-    // 兜底定时器：turn/end 永远不来时也要把工具还回去，不能让主人一直没工具。
     let timer = null
     let finished = false
     let resolveEnd = null
@@ -3862,12 +3862,29 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       if (finished) return
       finished = true
       if (timer) { clearTimeout(timer); timer = null }
-      releaseGate()
       resolveEnd(value)
     }
     timer = setTimeout(() => {
-      // 超时：turn/end 不会来了，这一轮的后备状态得自己清干净，
-      // 否则 st.suppressDelivery 一直挂着 true，主人下一条消息都会被判成「不投递」而永远发不出去。
+      // 等待超时不代表 DSH 已停稳。已提交的主动轮必须一直禁用工具，直到收到真正的结束回执。
+      if (gateOff) {
+        const key = busySessions.get(id)
+        const st = key && turnState.get(key)
+        if (st?.turnToken === turnToken) st.suppressDelivery = true
+        settle({ ok: false, reason: 'timeout' })
+        try {
+          if (typeof guardedAgent.cancel === 'function') {
+            Promise.resolve(guardedAgent.cancel({ kind: 'user' })).then(async () => {
+              // 即使宿主丢了 turn/end，也必须实际停稳才能归还工具权限。
+              if (!gateOff || typeof guardedAgent.whenIdle !== 'function') return
+              await guardedAgent.whenIdle()
+              if (!gateOff) return
+              releaseGate()
+              release(id, turnToken)
+            }).catch((error) => log.warn(`取消超时主动轮失败（${id}）：`, error.message))
+          }
+        } catch (error) { log.warn(`取消超时主动轮失败（${id}）：`, error.message) }
+        return
+      }
       try {
         const cur = map().chats[id]
         const key = cur?.sessionId ? sessionKey(cur.sessionId) : ''
@@ -3885,35 +3902,44 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     busySessions.delete(id)
     clearRunning(id)
     busy.set(id, Date.now())
-    try {
-      await pushToSession(chat, [{ type: 'text', text: String(prompt) }], '', {
-        queryText: userText || '',
-        turnToken,
-        suppressDelivery,
-        // 这一轮不插话、不合并、不改写；只等它结束拿结局
-        onTurnEnd: (r) => {
-          // suppressDelivery：原文交回调用方，它自己清洗、自己选载体投递。
-          // 这里不能报 sent（还没发），只把 raw 给她。
-          if (suppressDelivery) return settle({ ok: true, silent: !String(r?.text || ''), raw: String(r?.text || '') })
-          // 结局要分清三件事，调用方靠它决定「要不要回滚追问机会」：
-          //   · 轮次正常结束、但一个字都没发（她选了沉默 / 出站守卫拦下）→ ok:true, sent:''；
-          //     这是「她决定不说」，算追过，不能再追一次。
-          //   · 真发了 → ok:true, sent 是实际发出的正文。
-          //   · 投递出错（有 error）→ ok:false，调用方保守处理，不重试以免双发。
-          const error = String(r?.error || '')
-          const sent = String(r?.result?.sent || '')
-          if (error) return settle({ ok: false, reason: 'send-failed', error, sent })
-          settle({ ok: true, silent: !sent, sent })
-        },
-      })
-    } catch (error) {
-      // 提交失败：轮次没开起来，自己把 busy 放开（turn/end 不会来）并还工具
-      settle({ ok: false, reason: 'submit-failed', error: error?.message || String(error) })
+    const submission = pushToSession(chat, [{ type: 'text', text: String(prompt) }], '', {
+      queryText: userText || '',
+      turnToken,
+      suppressDelivery,
+      beforeSubmit: noTools ? (agent) => {
+        // 在最终提交用的 agent 作用域挂载：guard 不影响工具 schema，也能拒绝本地插件工具。
+        const tools = agent.ctx.tools
+        if (typeof tools?.guard !== 'function') throw new Error('宿主不支持 tools.guard，取消主动回合')
+        gateOff = tools.guard(() => '这一轮不能执行工具，请直接输出要说的话。')
+        guardedAgent = agent
+      } : undefined,
+      // 这一轮不插话、不合并、不改写；只等它结束拿结局
+      onTurnEnd: (r) => {
+        releaseGate()
+        // suppressDelivery：原文交回调用方，它自己清洗、自己选载体投递。
+        // 这里不能报 sent（还没发），只把 raw 给她。
+        if (suppressDelivery) return settle({ ok: true, silent: !String(r?.text || ''), raw: String(r?.text || '') })
+        // 结局要分清三件事，调用方靠它决定「要不要回滚追问机会」：
+        //   · 轮次正常结束、但一个字都没发（她选了沉默 / 出站守卫拦下）→ ok:true, sent:''；
+        //     这是「她决定不说」，算追过，不能再追一次。
+        //   · 真发了 → ok:true, sent 是实际发出的正文。
+        //   · 投递出错（有 error）→ ok:false，调用方保守处理，不重试以免双发。
+        const error = String(r?.error || '')
+        const sent = String(r?.result?.sent || '')
+        if (error) return settle({ ok: false, reason: 'send-failed', error, sent })
+        settle({ ok: true, silent: !sent, sent })
+      },
+    }).catch((error) => {
+      // 提交失败：轮次没开起来，turn/end 不会来。
+      releaseGate()
       release(id, turnToken)
+      if (!finished) {
+        finished = true
+        clearTimeout(timer)
+      }
       throw error
-    }
-    const result = await ended
-    return result
+    })
+    return Promise.race([submission.then(() => ended), ended])
   }
 
   /** 已验证主人身份的外部入口；复用已有聊天、记忆、转写和投递路径。调用方负责鉴权。 */
